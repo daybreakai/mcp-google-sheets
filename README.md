@@ -17,7 +17,7 @@
 
 ## 🤔 What is this?
 
-`mcp-google-sheets` is a Python-based MCP server that acts as a bridge between any MCP-compatible client (like Claude Desktop) and the Google Sheets API. It allows you to interact with your Google Spreadsheets using a defined set of tools, enabling powerful automation and data manipulation workflows driven by AI.
+`mcp-google-sheets` is a Python-based MCP server that acts as a bridge between any MCP-compatible client (like Claude Desktop) and Google Workspace APIs (Sheets and Docs). It allows you to interact with your Google Spreadsheets and Documents using a defined set of tools, enabling powerful automation and data manipulation workflows driven by AI.
 
 ---
 
@@ -80,7 +80,7 @@ _Refer to the [ID Reference Guide](#-id-reference-guide) for more information ab
     *   ➡️ See [**Usage with Claude Desktop**](#-usage-with-claude-desktop) for examples.
 
 6.  **⚡ Optional: Enable Tool Filtering (Reduce Context Usage)**
-    *   By default, all 19 tools are enabled (~13K tokens). To reduce context usage, enable only the tools you need.
+    *   By default, all 25 tools are enabled. To reduce context usage, enable only the tools you need.
     *   ➡️ See [**Tool Filtering**](#-tool-filtering-reduce-context-usage) for details.
 
 You're ready! Start issuing commands via your MCP client.
@@ -100,7 +100,7 @@ You're ready! Start issuing commands via your MCP client.
 
 ## 🎯 Tool Filtering (Reduce Context Usage)
 
-**Problem:** By default, this MCP server exposes all 19 tools, consuming ~13,000 tokens before any conversation begins. If you only need a few tools, this wastes valuable context window space.
+**Problem:** By default, this MCP server exposes all 25 tools (19 Sheets + 6 Docs). If you only need a few tools, this wastes valuable context window space.
 
 **Solution:** Use tool filtering to enable only the tools you actually use.
 
@@ -147,13 +147,19 @@ You can filter tools using either:
 
 When filtering, use these exact tool names (comma-separated, no spaces):
 
-**Most Common Tools (recommended subset):**
+**Most Common Sheets Tools (recommended subset):**
 - `get_sheet_data` - Read from spreadsheets
 - `update_cells` - Write to spreadsheets
 - `list_spreadsheets` - Find spreadsheets
 - `list_sheets` - Navigate tabs
 
-**All Available Tools:**
+**Most Common Docs Tools (recommended subset):**
+- `get_document_text` - Read document text
+- `create_document` - Create new documents
+- `append_text` - Add text to documents
+- `list_documents` - Find documents
+
+**All Sheets Tools:**
 - `add_columns`
 - `add_rows`
 - `batch_update`
@@ -174,13 +180,21 @@ When filtering, use these exact tool names (comma-separated, no spaces):
 - `share_spreadsheet`
 - `update_cells`
 
+**All Docs Tools:**
+- `append_text` - Append text to end of document
+- `create_document` - Create new Google Doc
+- `get_document` - Get full document structure
+- `get_document_text` - Extract plain text from document
+- `list_documents` - List documents in a folder
+- `replace_all_text` - Find and replace text in document
+
 **Note:** If neither `--include-tools` nor `ENABLED_TOOLS` is specified, all tools are enabled (default behavior).
 
 ---
 
 ## 🛠️ Available Tools & Resources
 
-This server exposes the following tools for interacting with Google Sheets:
+This server exposes tools for interacting with Google Sheets and Google Docs:
 
 _Refer to the [ID Reference Guide](#-id-reference-guide) for more information about the IDs used below._
 
@@ -263,6 +277,33 @@ _Refer to the [ID Reference Guide](#-id-reference-guide) for more information ab
 *   **`spreadsheet://{spreadsheet_id}/info`**: Get basic metadata about a Google Spreadsheet.
     *   _Returns:_ JSON string with spreadsheet information.
 
+### Google Docs Tools
+
+*   **`list_documents`**: Lists Google Docs documents in the specified Drive folder.
+    *   `folder_id` (optional string): Google Drive folder ID to search in. If omitted, uses the configured default folder or searches 'My Drive'.
+    *   _Returns:_ List of objects `[{id: string, title: string}]`
+*   **`get_document`**: Gets the full content and structure of a Google Docs document.
+    *   `document_id` (string): The document ID (from its URL).
+    *   _Returns:_ Full document object including body content, structural elements with startIndex/endIndex for positioning.
+*   **`get_document_text`**: Extracts plain text from a Google Docs document.
+    *   `document_id` (string): The document ID (from its URL).
+    *   _Returns:_ Object with `title`, `document_id`, and `text` (plain text content).
+*   **`create_document`**: Creates a new Google Docs document.
+    *   `title` (string): The title for the new document.
+    *   `folder_id` (optional string): Google Drive folder ID where the document should be created.
+    *   `initial_content` (optional string): Initial text content to add to the document.
+    *   _Returns:_ Object with `documentId`, `title`, and `folder`.
+*   **`append_text`**: Appends text to the end of a Google Docs document.
+    *   `document_id` (string): The document ID (from its URL).
+    *   `text` (string): The text to append. Use `\n` for new paragraphs.
+    *   _Returns:_ Result of the update operation.
+*   **`replace_all_text`**: Finds and replaces all occurrences of text in a document.
+    *   `document_id` (string): The document ID (from its URL).
+    *   `find_text` (string): The text to search for.
+    *   `replace_text` (string): The text to replace it with.
+    *   `match_case` (optional boolean, default `False`): Whether the search should be case-sensitive.
+    *   _Returns:_ Object with `success`, `document_id`, `occurrences_changed`, `find_text`, and `replace_text`.
+
 ---
 
 ## ☁️ Google Cloud Platform Setup (Detailed)
@@ -273,6 +314,7 @@ This setup is **required** before running the server.
 2.  **Enable APIs:** Navigate to "APIs & Services" -> "Library". Search for and enable:
     *   `Google Sheets API`
     *   `Google Drive API`
+    *   `Google Docs API`
 3.  **Configure Credentials:** You need to choose *one* authentication method below (Service Account is recommended).
 
 ---
@@ -583,6 +625,7 @@ _Refer to the [ID Reference Guide](#-id-reference-guide) for more information ab
 
 Once connected, try prompts like:
 
+**Google Sheets:**
 *   "List all spreadsheets I have access to." (or "in my AI Managed Sheets folder")
 *   "Create a new spreadsheet titled 'Quarterly Sales Report Q3 2024'."
 *   "In the 'Quarterly Sales Report' spreadsheet, get the data from Sheet1 range A1 to E10."
@@ -591,6 +634,14 @@ Once connected, try prompts like:
 *   "Append these rows to the 'Log' sheet in spreadsheet `XYZ`: `[['2024-07-31', 'Task A Completed'], ['2024-08-01', 'Task B Started']]`"
 *   "Get a summary of the spreadsheets 'Sales Data' and 'Inventory Count'."
 *   "Share the 'Team Vacation Schedule' spreadsheet with `team@example.com` as a reader and `manager@example.com` as a writer. Don't send notifications."
+
+**Google Docs:**
+*   "List all documents in my AI Managed Sheets folder."
+*   "Create a new document titled 'Meeting Notes - January 2024'."
+*   "Get the text content from the document with ID `1aBcDeFgHiJkLmNoPqRsTuVwXyZ`."
+*   "Create a document titled 'Project Proposal' with initial content 'This document outlines the project scope and timeline.'"
+*   "Append the following text to my 'Meeting Notes' document: '\n\nAction Items:\n- Review budget\n- Schedule follow-up'"
+*   "In the document 'Contract Template', replace all occurrences of '{{CLIENT_NAME}}' with 'Acme Corporation'."
 
 ---
 

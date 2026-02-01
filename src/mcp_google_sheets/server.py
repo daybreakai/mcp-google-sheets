@@ -26,7 +26,11 @@ from googleapiclient.discovery import build
 import google.auth
 
 # Constants
-SCOPES = ['https://www.googleapis.com/auth/spreadsheets', 'https://www.googleapis.com/auth/drive']
+SCOPES = [
+    'https://www.googleapis.com/auth/spreadsheets',
+    'https://www.googleapis.com/auth/drive',
+    'https://www.googleapis.com/auth/documents',
+]
 CREDENTIALS_CONFIG = os.environ.get('CREDENTIALS_CONFIG')
 TOKEN_PATH = os.environ.get('TOKEN_PATH', 'token.json')
 CREDENTIALS_PATH = os.environ.get('CREDENTIALS_PATH', 'credentials.json')
@@ -62,11 +66,15 @@ def _parse_enabled_tools() -> Optional[set]:
 ENABLED_TOOLS = _parse_enabled_tools()
 
 @dataclass
-class SpreadsheetContext:
-    """Context for Google Spreadsheet service"""
+class GoogleWorkspaceContext:
+    """Context for Google Workspace services (Sheets, Docs, Drive)"""
     sheets_service: Any
     drive_service: Any
+    docs_service: Any
     folder_id: Optional[str] = None
+
+# Backwards compatibility alias
+SpreadsheetContext = GoogleWorkspaceContext
 
 
 @asynccontextmanager
@@ -145,12 +153,14 @@ async def spreadsheet_lifespan(server: FastMCP) -> AsyncIterator[SpreadsheetCont
     # Build the services
     sheets_service = build('sheets', 'v4', credentials=creds)
     drive_service = build('drive', 'v3', credentials=creds)
-    
+    docs_service = build('docs', 'v1', credentials=creds)
+
     try:
-        # Provide the service in the context
-        yield SpreadsheetContext(
+        # Provide the services in the context
+        yield GoogleWorkspaceContext(
             sheets_service=sheets_service,
             drive_service=drive_service,
+            docs_service=docs_service,
             folder_id=DRIVE_FOLDER_ID if DRIVE_FOLDER_ID else None
         )
     finally:
@@ -1387,6 +1397,319 @@ def batch_update(spreadsheet_id: str,
     ).execute()
     
     return result
+
+
+# ============================================================================
+# Google Docs Tools
+# ============================================================================
+
+@tool(
+    annotations=ToolAnnotations(
+        title="List Documents",
+        readOnlyHint=True,
+    ),
+)
+def list_documents(folder_id: Optional[str] = None, ctx: Context = None) -> List[Dict[str, str]]:
+    """
+    List all Google Docs documents in the specified Google Drive folder.
+    If no folder is specified, uses the configured default folder or lists from 'My Drive'.
+
+    Args:
+        folder_id: Optional Google Drive folder ID to search in.
+                  If not provided, uses the configured default folder or searches 'My Drive'.
+
+    Returns:
+        List of documents with their ID and title
+    """
+    drive_service = ctx.request_context.lifespan_context.drive_service
+    # Use provided folder_id or fall back to configured default
+    target_folder_id = folder_id or ctx.request_context.lifespan_context.folder_id
+
+    query = "mimeType='application/vnd.google-apps.document'"
+
+    # If a specific folder is provided or configured, search only in that folder
+    if target_folder_id:
+        query += f" and '{target_folder_id}' in parents"
+        print(f"Searching for documents in folder: {target_folder_id}")
+    else:
+        print("Searching for documents in 'My Drive'")
+
+    # List documents
+    results = drive_service.files().list(
+        q=query,
+        spaces='drive',
+        includeItemsFromAllDrives=True,
+        supportsAllDrives=True,
+        fields='files(id, name)',
+        orderBy='modifiedTime desc'
+    ).execute()
+
+    documents = results.get('files', [])
+
+    return [{'id': doc['id'], 'title': doc['name']} for doc in documents]
+
+
+@tool(
+    annotations=ToolAnnotations(
+        title="Get Document",
+        readOnlyHint=True,
+    ),
+)
+def get_document(document_id: str, ctx: Context = None) -> Dict[str, Any]:
+    """
+    Get the full content and structure of a Google Docs document.
+
+    Args:
+        document_id: The ID of the document (found in the URL)
+
+    Returns:
+        Document object containing title, body content, and structural elements.
+        The body contains a 'content' array of structural elements (paragraphs,
+        tables, etc.) each with startIndex and endIndex for positioning.
+    """
+    docs_service = ctx.request_context.lifespan_context.docs_service
+
+    try:
+        document = docs_service.documents().get(documentId=document_id).execute()
+        return document
+    except Exception as e:
+        return {'error': f'Failed to get document: {str(e)}'}
+
+
+def _extract_text_from_element(element: Dict[str, Any]) -> str:
+    """Extract text from a document structural element."""
+    text = ""
+
+    if 'paragraph' in element:
+        for elem in element['paragraph'].get('elements', []):
+            if 'textRun' in elem:
+                text += elem['textRun'].get('content', '')
+
+    if 'table' in element:
+        for row in element['table'].get('tableRows', []):
+            for cell in row.get('tableCells', []):
+                for content_elem in cell.get('content', []):
+                    text += _extract_text_from_element(content_elem)
+
+    if 'tableOfContents' in element:
+        for content_elem in element['tableOfContents'].get('content', []):
+            text += _extract_text_from_element(content_elem)
+
+    return text
+
+
+@tool(
+    annotations=ToolAnnotations(
+        title="Get Document Text",
+        readOnlyHint=True,
+    ),
+)
+def get_document_text(document_id: str, ctx: Context = None) -> Dict[str, Any]:
+    """
+    Extract plain text content from a Google Docs document.
+    This is a simplified view that extracts all text without formatting details.
+
+    Args:
+        document_id: The ID of the document (found in the URL)
+
+    Returns:
+        Dictionary with 'title' and 'text' containing the plain text content
+    """
+    docs_service = ctx.request_context.lifespan_context.docs_service
+
+    try:
+        document = docs_service.documents().get(documentId=document_id).execute()
+
+        title = document.get('title', 'Untitled')
+        body = document.get('body', {})
+        content = body.get('content', [])
+
+        text = ""
+        for element in content:
+            text += _extract_text_from_element(element)
+
+        return {
+            'title': title,
+            'document_id': document_id,
+            'text': text
+        }
+    except Exception as e:
+        return {'error': f'Failed to get document text: {str(e)}'}
+
+
+@tool(
+    annotations=ToolAnnotations(
+        title="Create Document",
+        destructiveHint=True,
+    ),
+)
+def create_document(title: str,
+                    folder_id: Optional[str] = None,
+                    initial_content: Optional[str] = None,
+                    ctx: Context = None) -> Dict[str, Any]:
+    """
+    Create a new Google Docs document.
+
+    Args:
+        title: The title of the new document
+        folder_id: Optional Google Drive folder ID where the document should be created.
+                  If not provided, uses the configured default folder or creates in root.
+        initial_content: Optional initial text content to add to the document
+
+    Returns:
+        Information about the newly created document including its ID
+    """
+    docs_service = ctx.request_context.lifespan_context.docs_service
+    drive_service = ctx.request_context.lifespan_context.drive_service
+    target_folder_id = folder_id or ctx.request_context.lifespan_context.folder_id
+
+    try:
+        # Create the document
+        document = docs_service.documents().create(body={'title': title}).execute()
+        document_id = document.get('documentId')
+
+        # Move to folder if specified
+        if target_folder_id:
+            # Get current parents and move to target folder
+            file = drive_service.files().get(
+                fileId=document_id,
+                fields='parents',
+                supportsAllDrives=True
+            ).execute()
+            previous_parents = ",".join(file.get('parents', []))
+
+            drive_service.files().update(
+                fileId=document_id,
+                addParents=target_folder_id,
+                removeParents=previous_parents,
+                supportsAllDrives=True,
+                fields='id, parents'
+            ).execute()
+
+        # Add initial content if provided
+        if initial_content:
+            requests = [{
+                'insertText': {
+                    'text': initial_content,
+                    'endOfSegmentLocation': {'segmentId': ''}
+                }
+            }]
+            docs_service.documents().batchUpdate(
+                documentId=document_id,
+                body={'requests': requests}
+            ).execute()
+
+        folder_info = f" in folder {target_folder_id}" if target_folder_id else " in root"
+        print(f"Document created with ID: {document_id}{folder_info}")
+
+        return {
+            'documentId': document_id,
+            'title': title,
+            'folder': target_folder_id if target_folder_id else 'root'
+        }
+    except Exception as e:
+        return {'error': f'Failed to create document: {str(e)}'}
+
+
+@tool(
+    annotations=ToolAnnotations(
+        title="Append Text to Document",
+        destructiveHint=True,
+    ),
+)
+def append_text(document_id: str, text: str, ctx: Context = None) -> Dict[str, Any]:
+    """
+    Append text to the end of a Google Docs document.
+    This is the safest way to add content without worrying about indexes.
+
+    Args:
+        document_id: The ID of the document (found in the URL)
+        text: The text to append. Use '\\n' for new paragraphs.
+
+    Returns:
+        Result of the update operation
+    """
+    docs_service = ctx.request_context.lifespan_context.docs_service
+
+    try:
+        requests = [{
+            'insertText': {
+                'text': text,
+                'endOfSegmentLocation': {'segmentId': ''}
+            }
+        }]
+
+        result = docs_service.documents().batchUpdate(
+            documentId=document_id,
+            body={'requests': requests}
+        ).execute()
+
+        return {
+            'success': True,
+            'document_id': document_id,
+            'replies': result.get('replies', [])
+        }
+    except Exception as e:
+        return {'error': f'Failed to append text: {str(e)}'}
+
+
+@tool(
+    annotations=ToolAnnotations(
+        title="Replace All Text",
+        destructiveHint=True,
+    ),
+)
+def replace_all_text(document_id: str,
+                     find_text: str,
+                     replace_text: str,
+                     match_case: bool = False,
+                     ctx: Context = None) -> Dict[str, Any]:
+    """
+    Find and replace all occurrences of text in a Google Docs document.
+    This is useful for template filling or bulk text updates.
+
+    Args:
+        document_id: The ID of the document (found in the URL)
+        find_text: The text to search for
+        replace_text: The text to replace it with
+        match_case: Whether the search should be case-sensitive (default False)
+
+    Returns:
+        Result including the number of replacements made
+    """
+    docs_service = ctx.request_context.lifespan_context.docs_service
+
+    try:
+        requests = [{
+            'replaceAllText': {
+                'containsText': {
+                    'text': find_text,
+                    'matchCase': match_case
+                },
+                'replaceText': replace_text
+            }
+        }]
+
+        result = docs_service.documents().batchUpdate(
+            documentId=document_id,
+            body={'requests': requests}
+        ).execute()
+
+        # Extract the number of occurrences replaced
+        replies = result.get('replies', [])
+        occurrences_changed = 0
+        if replies and 'replaceAllText' in replies[0]:
+            occurrences_changed = replies[0]['replaceAllText'].get('occurrencesChanged', 0)
+
+        return {
+            'success': True,
+            'document_id': document_id,
+            'occurrences_changed': occurrences_changed,
+            'find_text': find_text,
+            'replace_text': replace_text
+        }
+    except Exception as e:
+        return {'error': f'Failed to replace text: {str(e)}'}
 
 
 def main():
